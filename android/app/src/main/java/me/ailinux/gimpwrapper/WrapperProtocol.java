@@ -26,6 +26,10 @@ import java.util.regex.Pattern;
 public final class WrapperProtocol {
 
     public static final int MAX_PROMPT_CHARS = 4000;
+    /** Mirror of MAX_PREVIEW_BYTES in wrapper.py (1 MiB image cap). */
+    public static final int MAX_PREVIEW_BYTES = 1024 * 1024;
+    private static final Set<String> PREVIEW_MIME_TYPES =
+            new LinkedHashSet<>(Arrays.asList("image/png", "image/jpeg", "image/webp"));
     public static final String PLATFORM = "android";
 
     private static final Pattern SLUG = Pattern.compile("^[a-z0-9][a-z0-9-]{0,63}$");
@@ -251,6 +255,124 @@ public final class WrapperProtocol {
                 + ",\"method\":\"tools/call\",\"params\":{\"name\":"
                 + jsonString(toolName.trim())
                 + ",\"arguments\":" + args + "}}";
+    }
+
+    /** One bounded preview image downloaded from the host. */
+    public static final class PreviewPayload {
+        public final int version;
+        public final String mimeType;
+        public final int sizeBytes;
+        public final String dataBase64;
+
+        PreviewPayload(int version, String mimeType, int sizeBytes, String dataBase64) {
+            this.version = version;
+            this.mimeType = mimeType;
+            this.sizeBytes = sizeBytes;
+            this.dataBase64 = dataBase64;
+        }
+    }
+
+    /**
+     * Parse a wrapper_preview_get answer. Pure-Java field extraction (no
+     * org.json, so it stays JVM-testable); every field is re-validated on
+     * the device: known image MIME type, size within the 1 MiB cap, and
+     * strict base64 characters only. Anything else is refused, never
+     * handed to the bitmap decoder.
+     */
+    public static PreviewPayload parsePreviewPayload(String body) {
+        if (body == null || body.isEmpty()) {
+            throw new IllegalArgumentException("empty preview response");
+        }
+        String mime = extractJsonString(body, "mime_type");
+        if (mime == null || !PREVIEW_MIME_TYPES.contains(mime)) {
+            throw new IllegalArgumentException("unsupported preview mime type: " + mime);
+        }
+        long size = extractJsonNumber(body, "size_bytes");
+        if (size <= 0 || size > MAX_PREVIEW_BYTES) {
+            throw new IllegalArgumentException(
+                    "preview size out of bounds: " + size);
+        }
+        long version = extractJsonNumber(body, "version");
+        if (version < 1 || version > Integer.MAX_VALUE) {
+            throw new IllegalArgumentException("invalid preview version: " + version);
+        }
+        String data = extractJsonString(body, "data_base64");
+        if (data == null || data.isEmpty()) {
+            throw new IllegalArgumentException("preview response carries no image data");
+        }
+        // Base64 of the capped image, plus padding slack.
+        int maxChars = (MAX_PREVIEW_BYTES * 4 / 3) + 8;
+        if (data.length() > maxChars) {
+            throw new IllegalArgumentException("preview data exceeds the size cap");
+        }
+        for (int i = 0; i < data.length(); i++) {
+            char c = data.charAt(i);
+            boolean ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+                    || (c >= '0' && c <= '9') || c == '+' || c == '/' || c == '=';
+            if (!ok) {
+                throw new IllegalArgumentException("preview data is not base64");
+            }
+        }
+        return new PreviewPayload((int) version, mime, (int) size, data);
+    }
+
+    private static String extractJsonString(String body, String key) {
+        String needle = "\"" + key + "\"";
+        int at = body.indexOf(needle);
+        if (at < 0) {
+            return null;
+        }
+        int colon = body.indexOf(':', at + needle.length());
+        if (colon < 0) {
+            return null;
+        }
+        int start = colon + 1;
+        while (start < body.length() && Character.isWhitespace(body.charAt(start))) {
+            start++;
+        }
+        if (start >= body.length() || body.charAt(start) != '"') {
+            return null;
+        }
+        StringBuilder out = new StringBuilder();
+        for (int i = start + 1; i < body.length(); i++) {
+            char c = body.charAt(i);
+            if (c == '\\' && i + 1 < body.length()) {
+                out.append(body.charAt(++i));
+            } else if (c == '"') {
+                return out.toString();
+            } else {
+                out.append(c);
+            }
+        }
+        return null;
+    }
+
+    private static long extractJsonNumber(String body, String key) {
+        String needle = "\"" + key + "\"";
+        int at = body.indexOf(needle);
+        if (at < 0) {
+            return -1;
+        }
+        int colon = body.indexOf(':', at + needle.length());
+        if (colon < 0) {
+            return -1;
+        }
+        int start = colon + 1;
+        while (start < body.length() && Character.isWhitespace(body.charAt(start))) {
+            start++;
+        }
+        int end = start;
+        while (end < body.length() && Character.isDigit(body.charAt(end))) {
+            end++;
+        }
+        if (end == start) {
+            return -1;
+        }
+        try {
+            return Long.parseLong(body.substring(start, end));
+        } catch (NumberFormatException e) {
+            return -1;
+        }
     }
 
     /**

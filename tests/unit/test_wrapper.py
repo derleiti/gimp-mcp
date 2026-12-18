@@ -114,3 +114,67 @@ def test_store_rejects_unsafe_input(tmp_path):
         store.record_version("ok-1", origin="ai")  # no file at all
     with pytest.raises(WrapperError):
         store.manual_reimport("ok-1")  # nothing to reimport yet
+
+
+PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"fake-png-payload"
+
+
+def test_preview_download_bounded_and_versioned(tmp_path):
+    import base64
+    import hashlib
+
+    store = WrapperStore(tmp_path / "wrapper")
+    store.create("brumo-1", "Brumo")
+    png = tmp_path / "brumo.png"
+    png.write_bytes(PNG_BYTES)
+    store.record_version("brumo-1", origin="ai", preview_path=png, prompt="a bear")
+    png2 = tmp_path / "brumo2.jpg"
+    png2.write_bytes(b"\xff\xd8\xff" + b"jpeg-payload")
+    store.record_version("brumo-1", origin="quick", preview_path=png2)
+
+    current = store.preview("brumo-1")
+    assert current["version"] == 2
+    assert current["mime_type"] == "image/jpeg"
+    assert base64.b64decode(current["data_base64"]).startswith(b"\xff\xd8\xff")
+
+    first = store.preview("brumo-1", version=1)
+    assert first["mime_type"] == "image/png"
+    assert first["size_bytes"] == len(PNG_BYTES)
+    assert first["sha256"] == hashlib.sha256(PNG_BYTES).hexdigest()
+    assert base64.b64decode(first["data_base64"]) == PNG_BYTES
+    # No host path leaks to the phone.
+    assert "preview_path" not in first and str(tmp_path) not in str(first.values())
+
+    with pytest.raises(WrapperError):
+        store.preview("brumo-1", version=99)
+    with pytest.raises(WrapperError):
+        store.preview("brumo-1", version=True)
+    with pytest.raises(WrapperError):
+        store.preview("../escape")
+
+
+def test_preview_rejects_swapped_oversize_and_missing(tmp_path):
+    from gimp_mcp.wrapper import MAX_PREVIEW_BYTES
+
+    store = WrapperStore(tmp_path / "wrapper")
+    store.create("ok-1", "Ok")
+    with pytest.raises(WrapperError):
+        store.preview("ok-1")  # no version yet
+
+    xcf = tmp_path / "a.xcf"
+    xcf.write_bytes(b"xcf")
+    store.record_version("ok-1", origin="ai", editable_path=xcf)
+    with pytest.raises(WrapperError):
+        store.preview("ok-1")  # version without preview
+
+    swapped = tmp_path / "swapped.png"
+    swapped.write_bytes(b"not a png at all")
+    store.record_version("ok-1", origin="ai", preview_path=swapped)
+    with pytest.raises(WrapperError):
+        store.preview("ok-1")  # magic bytes do not match .png
+
+    big = tmp_path / "big.png"
+    big.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * MAX_PREVIEW_BYTES)
+    store.record_version("ok-1", origin="ai", preview_path=big)
+    with pytest.raises(WrapperError):
+        store.preview("ok-1")  # over the 1 MiB download cap

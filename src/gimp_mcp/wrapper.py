@@ -27,6 +27,7 @@ does not render anything itself:
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import json
@@ -38,6 +39,11 @@ from typing import Any
 
 MAX_PROMPT_CHARS = 4000
 MAX_FILE_BYTES = 256 * 1024 * 1024
+# Preview download cap: base64 inflates by ~4/3 and the Android client
+# bounds responses at 2 MiB, so 1 MiB of image stays safely inside it.
+MAX_PREVIEW_BYTES = 1024 * 1024
+PREVIEW_MIME_TYPES = {".png": "image/png", ".jpg": "image/jpeg",
+                      ".jpeg": "image/jpeg", ".webp": "image/webp"}
 EDITABLE_EXTENSIONS = {".xcf"}
 PREVIEW_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
 ORIGINS = {"ai", "manual", "quick", "import"}
@@ -176,6 +182,16 @@ def _checked_file(path: str | Path, extensions: set[str], kind: str) -> Path:
     return candidate.resolve()
 
 
+def _has_image_magic(data: bytes, mime_type: str) -> bool:
+    if mime_type == "image/png":
+        return data.startswith(b"\x89PNG\r\n\x1a\n")
+    if mime_type == "image/jpeg":
+        return data.startswith(b"\xff\xd8\xff")
+    if mime_type == "image/webp":
+        return len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+    return False
+
+
 class WrapperStore:
     """Version history per artwork, persisted as JSON under ``root``.
 
@@ -266,6 +282,45 @@ class WrapperStore:
         artwork.versions.append(version)
         self._save(artwork)
         return version
+
+    def preview(self, artwork_id: str, version: int | None = None) -> dict[str, Any]:
+        """Return one recorded preview image as bounded base64.
+
+        Only the preview path already recorded for a version is read; the
+        caller cannot name a file. The file is re-validated on every read
+        (extension, size cap, image magic bytes), so a swapped or renamed
+        file is refused instead of shipped to the phone.
+        """
+        artwork = self.get(artwork_id)
+        if version is None:
+            chosen = artwork.current
+        else:
+            if isinstance(version, bool) or not isinstance(version, int) or version < 1:
+                raise WrapperError("version must be a positive integer")
+            chosen = next((v for v in artwork.versions if v.version == version), None)
+            if chosen is None:
+                raise WrapperError(f"unknown version {version} for artwork: {artwork_id}")
+        if chosen is None or not chosen.preview_path:
+            raise WrapperError("artwork version has no preview image")
+        preview = _checked_file(chosen.preview_path, PREVIEW_EXTENSIONS, "preview")
+        size = preview.stat().st_size
+        if size > MAX_PREVIEW_BYTES:
+            raise WrapperError(
+                f"preview exceeds {MAX_PREVIEW_BYTES} bytes ({size}); "
+                "export a smaller preview first")
+        data = preview.read_bytes()
+        mime = PREVIEW_MIME_TYPES[preview.suffix.lower()]
+        if not _has_image_magic(data, mime):
+            raise WrapperError("preview file content does not match its image type")
+        return {
+            "artwork_id": artwork_id,
+            "version": chosen.version,
+            "origin": chosen.origin,
+            "mime_type": mime,
+            "size_bytes": size,
+            "sha256": hashlib.sha256(data).hexdigest(),
+            "data_base64": base64.b64encode(data).decode("ascii"),
+        }
 
     def manual_reimport(self, artwork_id: str, *, note: str = "") -> dict[str, Any]:
         """Detect a manual GIMP save and continue from the changed file.
@@ -365,6 +420,8 @@ def build_wrapper_plan(request: dict[str, Any]) -> dict[str, Any]:
          "detail": "show the finished image in the app"},
         {"step": "record_version", "tool": "wrapper_version_record",
          "detail": "XCF + preview + prompt become the next artwork version"},
+        {"step": "preview_download", "tool": "wrapper_preview_get",
+         "detail": "bounded base64 preview of the recorded version for the app"},
         {"step": "continue_loop",
          "detail": "edit further by AI prompt, quick tools, or manually in GIMP; save is reimported by hash"},
     ]

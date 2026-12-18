@@ -741,6 +741,15 @@ def wrapper_version_record(artwork_id: str, origin: str, editable_path: str | No
 
 
 @mcp.tool()
+def wrapper_preview_get(artwork_id: str, version: int | None = None) -> dict[str, Any]:
+    """Download the recorded preview (PNG/JPG/WebP, max 1 MiB) of an artwork version as base64 for the wrapper app. Only the preview path stored for that version is read, re-validated by extension, size and image magic bytes; no caller-named file paths."""
+    try:
+        return _ok(wrapper_store.preview(artwork_id, version))
+    except WrapperError as exc:
+        return {'ok': False, 'error': {'code': 'INVALID_WRAPPER_REQUEST', 'message': str(exc), 'recoverable': True}}
+
+
+@mcp.tool()
 def wrapper_manual_reimport(artwork_id: str, note: str = "") -> dict[str, Any]:
     """Pick up a manual GIMP save: if the current XCF hash changed, it becomes a new manual version the next AI prompt continues from; unchanged is an honest no-op."""
     try:

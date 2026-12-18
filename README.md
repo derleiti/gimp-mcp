@@ -269,10 +269,10 @@ client polls, because a render can exceed a synchronous MCP timeout.
 
 Prototype tools: `wrapper_quick_tools`, `wrapper_plan`,
 `wrapper_artwork_create`, `wrapper_artwork_status`, `wrapper_artwork_list`,
-`wrapper_version_record`, `wrapper_manual_reimport`. Core logic lives in
+`wrapper_version_record`, `wrapper_manual_reimport`,
+`wrapper_preview_get` (bounded base64 preview download for the app). Core logic lives in
 `src/gimp_mcp/wrapper.py` (platform-neutral, unit-tested). The
 Android-first client prototype lives in `android/` (native Java,
 framework-only UI, quick-tool bar above the prompt, on-device
 prompt/endpoint validation, JVM unit tests; see `android/README.md`);
-preview download, a touch editor and the Horizon client are follow-up
-slices.
+a touch editor and the Horizon client are follow-up slices.

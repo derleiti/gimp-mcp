@@ -2,11 +2,15 @@ package me.ailinux.gimpwrapper;
 
 import android.app.Activity;
 import android.content.SharedPreferences;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.os.Bundle;
+import android.util.Base64;
 import android.text.InputType;
 import android.view.View;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.ImageView;
 import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -27,10 +31,10 @@ import java.util.concurrent.Executors;
  * the AI prompt. The phone is remote control + preview; GIMP renders on
  * the PC host and the MCP server stays on localhost there. This slice
  * validates and sends wrapper_plan / wrapper_quick_tools /
- * wrapper_manual_reimport requests and shows the host answer honestly.
+ * wrapper_manual_reimport requests, downloads the recorded preview of an
+ * artwork version (wrapper_preview_get, bounded base64) and shows it.
  * It does not render, does not hold a model key, and does not pretend a
- * plan is a finished image: the async render job and preview download
- * are the next slice.
+ * plan is a finished image: the async render job is the next slice.
  */
 public class MainActivity extends Activity {
 
@@ -51,6 +55,7 @@ public class MainActivity extends Activity {
     private EditText promptField;
     private TextView statusView;
     private TextView previewView;
+    private ImageView previewImage;
     private Button modeButton;
     private boolean editMode = false;
 
@@ -89,6 +94,11 @@ public class MainActivity extends Activity {
         previewView.setMinHeight(dp(160));
         previewView.setGravity(android.view.Gravity.CENTER);
         root.addView(previewView);
+        previewImage = new ImageView(this);
+        previewImage.setAdjustViewBounds(true);
+        previewImage.setMaxHeight(dp(360));
+        previewImage.setContentDescription("Artwork preview from the PC host");
+        root.addView(previewImage);
 
         // Basic media tools above the AI prompt (the core of the idea).
         TextView quickLabel = new TextView(this);
@@ -137,6 +147,11 @@ public class MainActivity extends Activity {
         reimport.setText("Manual save reimport");
         reimport.setOnClickListener(v -> manualReimport());
         secondary.addView(reimport);
+
+        Button loadPreview = new Button(this);
+        loadPreview.setText("Load preview");
+        loadPreview.setOnClickListener(v -> loadPreview());
+        secondary.addView(loadPreview);
         root.addView(secondary);
 
         statusView = new TextView(this);
@@ -228,6 +243,88 @@ public class MainActivity extends Activity {
         callSimple("wrapper_manual_reimport", args);
     }
 
+    private void loadPreview() {
+        String artwork = artworkField.getText().toString().trim();
+        if (artwork.isEmpty()) {
+            setStatus("Not sent: preview download needs an artwork slug.");
+            return;
+        }
+        final String endpoint = endpointField.getText().toString();
+        final String token = tokenField.getText().toString();
+        try {
+            WrapperProtocol.validateEndpoint(endpoint, token);
+        } catch (IllegalArgumentException e) {
+            setStatus("Not sent: " + e.getMessage());
+            return;
+        }
+        savePrefs();
+        setStatus("Downloading preview for " + artwork + "…");
+        String args = "{\"artwork_id\":" + WrapperProtocol.jsonString(artwork) + "}";
+        worker.execute(() -> {
+            try {
+                WrapperClient.Result result =
+                        client.callTool(endpoint, token, "wrapper_preview_get", args);
+                showPreview(result);
+            } catch (Exception e) {
+                showError(e);
+            }
+        });
+    }
+
+    private void showPreview(WrapperClient.Result result) {
+        // Never dump base64 into the status text; parse, validate, decode.
+        try {
+            if (result.httpStatus < 200 || result.httpStatus >= 300
+                    || result.isToolError()) {
+                runOnUiThread(() -> setStatus("wrapper_preview_get → HTTP "
+                        + result.httpStatus
+                        + (result.isToolError() ? " (tool error)" : "")
+                        + "\nNo preview loaded; check the artwork slug and "
+                        + "that a version with a preview was recorded."));
+                return;
+            }
+            WrapperProtocol.PreviewPayload payload =
+                    WrapperProtocol.parsePreviewPayload(result.body);
+            byte[] bytes = Base64.decode(payload.dataBase64, Base64.DEFAULT);
+            if (bytes.length != payload.sizeBytes) {
+                throw new IllegalArgumentException(
+                        "preview size mismatch: host said " + payload.sizeBytes
+                        + " bytes, decoded " + bytes.length);
+            }
+            BitmapFactory.Options bounds = new BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.length, bounds);
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0
+                    || bounds.outWidth > 8192 || bounds.outHeight > 8192) {
+                throw new IllegalArgumentException(
+                        "preview dimensions out of bounds: "
+                        + bounds.outWidth + "x" + bounds.outHeight);
+            }
+            BitmapFactory.Options options = new BitmapFactory.Options();
+            options.inSampleSize = 1;
+            while (bounds.outWidth / options.inSampleSize > 2048
+                    || bounds.outHeight / options.inSampleSize > 2048) {
+                options.inSampleSize *= 2;
+            }
+            Bitmap bitmap = BitmapFactory.decodeByteArray(
+                    bytes, 0, bytes.length, options);
+            if (bitmap == null) {
+                throw new IllegalArgumentException("preview image could not be decoded");
+            }
+            runOnUiThread(() -> {
+                previewImage.setImageBitmap(bitmap);
+                previewView.setText("[ preview v" + payload.version + " · "
+                        + payload.mimeType + " · " + payload.sizeBytes
+                        + " bytes · " + bounds.outWidth + "x" + bounds.outHeight + " ]");
+                setStatus("Preview loaded from host (version " + payload.version
+                        + "). Edit further by AI prompt, quick tools, or "
+                        + "manually in GIMP on the PC host.");
+            });
+        } catch (IllegalArgumentException e) {
+            runOnUiThread(() -> setStatus("Preview refused: " + e.getMessage()));
+        }
+    }
+
     private void callSimple(String toolName, String argumentsJson) {
         final String endpoint = endpointField.getText().toString();
         final String token = tokenField.getText().toString();
@@ -258,7 +355,7 @@ public class MainActivity extends Activity {
                     + (result.isToolError() ? " (tool error)" : "") + "\n" + body);
             if (result.httpStatus >= 200 && result.httpStatus < 300
                     && !result.isToolError()) {
-                previewView.setText("[ host answered — preview download is the next slice ]");
+                previewView.setText("[ host answered — Load preview shows the recorded image ]");
             }
         });
     }

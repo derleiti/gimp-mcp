@@ -106,6 +106,32 @@ public class WrapperProtocolTest {
         assertFalse(WrapperProtocol.isTerminalJobState(null));
     }
 
+    @Test
+    public void previewPayloadParsingValidatesOnDevice() {
+        String body = "{\"result\":{\"structuredContent\":{\"ok\":true,\"data\":{"
+                + "\"artwork_id\":\"brumo-1\",\"version\":3,\"origin\":\"ai\","
+                + "\"mime_type\":\"image/png\",\"size_bytes\":12,"
+                + "\"data_base64\":\"iVBORw0KGgo=\"}}}}";
+        WrapperProtocol.PreviewPayload payload =
+                WrapperProtocol.parsePreviewPayload(body);
+        assertEquals(3, payload.version);
+        assertEquals("image/png", payload.mimeType);
+        assertEquals(12, payload.sizeBytes);
+        assertEquals("iVBORw0KGgo=", payload.dataBase64);
+
+        // Unknown MIME type, oversize, missing data and non-base64 refused.
+        expectInvalid(() -> WrapperProtocol.parsePreviewPayload(
+                body.replace("image/png", "text/html")));
+        expectInvalid(() -> WrapperProtocol.parsePreviewPayload(
+                body.replace("\"size_bytes\":12", "\"size_bytes\":2097152")));
+        expectInvalid(() -> WrapperProtocol.parsePreviewPayload(
+                "{\"mime_type\":\"image/png\",\"size_bytes\":12,\"version\":1}"));
+        expectInvalid(() -> WrapperProtocol.parsePreviewPayload(
+                body.replace("iVBORw0KGgo=", "not base64!!")));
+        expectInvalid(() -> WrapperProtocol.parsePreviewPayload(""));
+        expectInvalid(() -> WrapperProtocol.parsePreviewPayload(null));
+    }
+
     private static void expectInvalid(Runnable action) {
         try {
             action.run();
