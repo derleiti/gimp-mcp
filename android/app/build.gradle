@@ -1,0 +1,36 @@
+plugins {
+    id "com.android.application"
+}
+
+android {
+    namespace "me.ailinux.gimpwrapper"
+    compileSdk 35
+
+    defaultConfig {
+        applicationId "me.ailinux.gimpwrapper"
+        minSdk 26
+        targetSdk 35
+        versionCode 1
+        versionName "0.1.0-prototype"
+    }
+
+    buildTypes {
+        debug {
+            // Prototype only: no release signing in this slice.
+            minifyEnabled false
+        }
+        release {
+            minifyEnabled false
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+dependencies {
+    // Framework-only UI on purpose: no AndroidX in the prototype slice.
+    testImplementation "junit:junit:4.13.2"
+}
