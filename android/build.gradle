@@ -1,0 +1,6 @@
+// Top-level build file. Versions pinned to what the AILinux build host
+// already caches (AGP 8.7.3 / Gradle 8.14.3) so the prototype builds
+// offline there; CI resolves the same versions from google()/mavenCentral().
+plugins {
+    id "com.android.application" version "8.7.3" apply false
+}

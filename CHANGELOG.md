@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Android wrapper prototype (Android first)
+- Added native Android prototype under `android/` (`me.ailinux.gimpwrapper`,
+  Java, framework-only UI): quick-tool bar above the AI prompt mirroring the
+  wrapper-core registry, on-device prompt/endpoint validation (loopback HTTP
+  only via tunnel, otherwise HTTPS + token), and `wrapper_plan` /
+  `wrapper_quick_tools` / `wrapper_manual_reimport` requests to the PC host.
+  Phone is remote control + preview; GIMP renders on the host, no model key
+  in the app, preview download and touch editor are follow-up slices.
+- JVM unit tests for the mirrored protocol rules and an Android CI workflow
+  (unit tests + debug APK artifact).
+
 ### Wrapper prototype (AI + manual editing loop)
 - Added platform-neutral wrapper core (`wrapper.py`): quick-tool registry
   above the AI prompt (existing semantic tools only), artwork version
