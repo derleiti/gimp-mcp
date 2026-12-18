@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Brumo Poster Factory
+- Added `poster_factory_plan` and `poster_factory_create` MCP tools: one
+  validated recipe deterministically builds feed (1080x1080), story
+  (1080x1920) and link (1200x630) posters, each exported as XCF+PNG+JPG
+  through the existing semantic tools only.
+- Recipe validation rejects unknown/executable fields, unsafe slugs, bad
+  colors and low contrast; plans enforce a 64px safe margin, wrapped-text
+  fit, preview + vision capture before export, PathPolicy output roots and
+  no-overwrite-by-default.
+- Fixed README version drift (0.4 -> 0.5, matching package/Changelog).
+
 ## 0.5.0 - 2026-09-27
 
 ### Complete semantic editing core
