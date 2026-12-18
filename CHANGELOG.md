@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Wrapper preview download (Android + host)
+- Added `wrapper_preview_get` MCP tool: returns the recorded preview
+  (PNG/JPG/WebP, max 1 MiB) of an artwork version as base64. Only the
+  preview path stored for that version is read, re-validated by
+  extension, size cap and image magic bytes; no caller-named paths and
+  no host path in the answer.
+- Android prototype: **Load preview** button downloads that preview,
+  re-validates MIME type/size/base64 on-device, checks decoded size and
+  dimensions (sampled decode above 2048 px), and shows the bitmap above
+  the quick-tool bar. Base64 is never dumped into the status text.
+- Unit tests on both sides (Python store + JVM protocol parser).
+
+
 ### Android wrapper prototype (Android first)
 - Added native Android prototype under `android/` (`me.ailinux.gimpwrapper`,
   Java, framework-only UI): quick-tool bar above the AI prompt mirroring the

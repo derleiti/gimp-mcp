@@ -24,7 +24,11 @@ wrapper.
   (`res/xml/network_security_config.xml`).
 - Sends `wrapper_plan`, `wrapper_quick_tools` and
   `wrapper_manual_reimport` MCP `tools/call` requests and shows the host
-  answer verbatim. Async-job polling backoff is implemented in
+  answer verbatim. **Load preview** downloads the recorded preview of an
+  artwork version via `wrapper_preview_get` (bounded base64, max 1 MiB
+  PNG/JPG/WebP, only the stored preview path is read on the host),
+  re-validates MIME type/size/base64 on-device, checks decoded size and
+  dimensions, and shows the bitmap. Async-job polling backoff is implemented in
   `WrapperProtocol` because host renders can outlive a synchronous MCP
   timeout (~155 s/format measured for Poster Factory).
 
@@ -32,9 +36,9 @@ wrapper.
 
 - No rendering on the phone and no model key in the app. GIMP renders on
   the PC host (`zombie-pc`); the phone is remote control + preview.
-- No preview download/display yet, no touch editor, no model picker UI,
-  no release signing. A plan answer is not a finished image and the UI
-  says so.
+- No touch editor, no model picker UI, no release signing yet. A plan
+  answer is not a finished image and the UI says so; the preview shows
+  the last recorded version, it does not render anything itself.
 
 ## Build & test
 
