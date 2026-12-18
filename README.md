@@ -18,7 +18,7 @@ Produktionsnaher MCP-Server fuer strukturierte GIMP-3-Automation. Ziel ist eine 
 
 `MCP client -> semantic tools -> SessionManager -> GimpBridge -> GIMP python-fu-eval -> libgimp/PDB/DrawableFilter`
 
-Version 0.4 kombiniert crash-isolierte Batch-Aufrufe mit einer optionalen persistenten GIMP-Bridge. Direkte Live-Operationen werden fuer sichere Layer-Mutationen verwendet; bei Ausfall bleibt Batch der deterministische Fallback.
+Version 0.5 kombiniert crash-isolierte Batch-Aufrufe mit einer optionalen persistenten GIMP-Bridge. Direkte Live-Operationen werden fuer sichere Layer-Mutationen verwendet; bei Ausfall bleibt Batch der deterministische Fallback.
 
 ## Installation
 
@@ -151,7 +151,7 @@ The persistent bridge started as a visible document mirror. In 0.4 it also suppo
 
 See `docs/CREATIVE_AI_CLOUD.md` for the shared multi-application direction, including a proposed FL Studio MCP adapter.
 
-## GIMP MCP Studio 0.4
+## GIMP MCP Studio 0.5
 
 The default Control Center view is now **Studio**: prompt -> selected provider/model -> persistent artwork job -> safe semantic GIMP actions -> live preview -> follow-up/export workflow. Jobs survive application restarts and recover as paused instead of silently disappearing.
 
@@ -170,6 +170,36 @@ The Control Center Live view refreshes `preview.png` from the selected artwork s
 
 Run `./scripts/auto-debug` for a repeatable health pass. It records results in `~/.local/state/gimp-mcp/auto-debug.log` and checks the test suite, native provider status, latest preview integrity, a real PNG export, the live bridge state, and the Streamable HTTP MCP handshake. GUI runtime exceptions are written to `~/.local/state/gimp-mcp/gui.log`.
 
+
+## Brumo Poster Factory
+
+One validated recipe becomes deterministic social posters in three formats:
+1080x1080 (`feed`), 1080x1920 (`story`) and 1200x630 (`link`), each
+exported as XCF + PNG + JPG.
+
+- `poster_factory_plan(recipe)` validates the recipe and returns the full
+  allowlisted semantic-tool plan plus QA data without touching GIMP.
+- `poster_factory_create(recipe)` executes that plan through the existing
+  `session_create`/`shape_create`/`text_create`/`preview_render`/
+  `vision_capture`/`export_artwork` tools. It stops at the first failed
+  step and reports completed formats honestly.
+- Recipe fields: `title` (required), `subtitle`, `footer`, `slug`,
+  `background_color`, `accent_color`, `text_color` (`#RRGGBB`),
+  `formats`, `output_dir`, `overwrite`, `cooler`. Unknown or executable
+  fields are rejected; no model-provided Python or shell is ever run.
+- QA gates: 64px safe margin, WCAG contrast (text >= 4.5:1, accent
+  >= 3:1), wrapped-text fit per format, fresh preview and vision capture
+  before export, output paths under the PathPolicy roots, and existing
+  outputs refused unless `overwrite=true` is explicit.
+- `cooler=true` adds the deterministic honey-echo motif (the bounded
+  Make-it-Cooler variant), never a free-form model plan.
+
+Example recipe:
+
+```json
+{"title": "Stay ahead, stay ailinux", "subtitle": "Brumo Poster Factory",
+ "output_dir": "~/Pictures/brumo-posters", "cooler": true}
+```
 
 ## Vision-assisted MCP
 

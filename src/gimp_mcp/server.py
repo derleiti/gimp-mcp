@@ -19,6 +19,7 @@ from .sessions import SessionManager
 from .live_bridge import LiveBridge
 from .jobs import JobManager
 from .prompt_runner import PromptRunner
+from .poster_factory import PosterRecipeError, build_poster_plan, run_poster_factory
 from .studio_mcp_client import StudioMcpClient
 from .vision import VisionRenderer
 from .control_settings import ControlSettings
@@ -517,6 +518,7 @@ def _studio_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         "pdb_call": pdb_call,
         "preview_render": preview_render,
         "vision_capture": vision_capture,
+        "export_artwork": export_artwork,
     }
     fn = allowed.get(name)
     if fn is None:
@@ -646,6 +648,41 @@ def artwork_make_it_cooler(job_id: str, preset: str = "Make it cooler") -> dict[
     except KeyError:
         return {"ok": False, "error": {"code": "JOB_NOT_FOUND", "message": f"Unknown job: {job_id}", "recoverable": False}}
 
+
+
+@mcp.tool()
+def poster_factory_plan(recipe: dict[str, Any]) -> dict[str, Any]:
+    """Validate a Brumo Poster Factory recipe and return its deterministic feed/story/link plans without touching GIMP. Recipe fields: title, optional subtitle/footer/slug/colors/formats/output_dir/overwrite/cooler. Output paths must stay under the allowed roots."""
+    try:
+        plan = build_poster_plan(recipe)
+        output_dir = policy.resolve(plan["recipe"]["output_dir"])
+        plan["recipe"]["output_dir"] = str(output_dir)
+        for fmt in plan["formats"]:
+            fmt["exports"] = [str(output_dir / Path(path).name) for path in fmt["exports"]]
+            for step in fmt["steps"]:
+                if step["tool"] == "export_artwork":
+                    step["arguments"]["output_path"] = str(output_dir / Path(step["arguments"]["output_path"]).name)
+        return _ok(plan)
+    except PosterRecipeError as exc:
+        return {'ok': False, 'error': {'code': 'INVALID_POSTER_RECIPE', 'message': str(exc), 'recoverable': True}}
+    except GimpMcpError as exc:
+        return exc.as_dict()
+
+@mcp.tool()
+def poster_factory_create(recipe: dict[str, Any]) -> dict[str, Any]:
+    """Create Brumo posters (1080x1080 feed, 1080x1920 story, 1200x630 link) from one validated recipe, exporting XCF+PNG+JPG per format. Existing outputs are refused before any GIMP work unless recipe overwrite=true. Stops at the first failed step and reports completed formats."""
+    planned = poster_factory_plan(recipe)
+    if not planned.get('ok'):
+        return planned
+    plan = planned['data']
+    if not plan['recipe']['overwrite']:
+        existing = [path for fmt in plan['formats'] for path in fmt['exports'] if Path(path).exists()]
+        if existing:
+            return {'ok': False, 'error': {'code': 'INVALID_PATH', 'message': f"Output exists: {existing[0]}", 'recoverable': True}}
+    result = run_poster_factory(plan['recipe'], _studio_tool_call)
+    if result.get('ok'):
+        return _ok(result)
+    return {'ok': False, 'data': result, 'error': {'code': 'POSTER_FACTORY_FAILED', 'message': str(result.get('failed', {})), 'recoverable': True}}
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO)
