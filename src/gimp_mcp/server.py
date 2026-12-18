@@ -20,6 +20,7 @@ from .live_bridge import LiveBridge
 from .jobs import JobManager
 from .prompt_runner import PromptRunner
 from .poster_factory import PosterRecipeError, build_poster_plan, run_poster_factory
+from .wrapper import WrapperError, WrapperStore, build_wrapper_plan, quick_tools
 from .studio_mcp_client import StudioMcpClient
 from .vision import VisionRenderer
 from .control_settings import ControlSettings
@@ -33,6 +34,7 @@ ops = GimpOperations(bridge, sessions)
 exports = ExportService(ops)
 public_exports = PublicExportManager(settings.state_dir / "public-exports", exports, base_url=os.getenv("GIMP_MCP_PUBLIC_EXPORT_BASE_URL", "https://ailinux.me/gimp-mcp/download"), ttl=int(os.getenv("GIMP_MCP_PUBLIC_EXPORT_TTL", "86400")))
 live_bridge = LiveBridge()
+wrapper_store = WrapperStore(settings.state_dir / "wrapper")
 events = EventBus(settings.state_dir / "events.jsonl")
 providers = ProviderManager()
 jobs = JobManager(settings.state_dir / "jobs")
@@ -683,6 +685,69 @@ def poster_factory_create(recipe: dict[str, Any]) -> dict[str, Any]:
     if result.get('ok'):
         return _ok(result)
     return {'ok': False, 'data': result, 'error': {'code': 'POSTER_FACTORY_FAILED', 'message': str(result.get('failed', {})), 'recoverable': True}}
+
+
+@mcp.tool()
+def wrapper_quick_tools(category: str | None = None) -> dict[str, Any]:
+    """Basic media tools shown above the AI prompt in the wrapper app (Android/PC/Horizon). Each maps to an existing semantic MCP tool; no raw Python/shell/PDB in the quick bar."""
+    return _ok(quick_tools(category))
+
+
+@mcp.tool()
+def wrapper_plan(request: dict[str, Any]) -> dict[str, Any]:
+    """Validate a wrapper prompt request (prompt, mode create/edit, platform android/pc/horizon, provider/model, artwork_id, quick_tools) and return the bounded step list against the localhost MCP: manual-save reimport, async AI job, preview, version record, continue loop. Does not touch GIMP."""
+    try:
+        return _ok(build_wrapper_plan(request))
+    except WrapperError as exc:
+        return {'ok': False, 'error': {'code': 'INVALID_WRAPPER_REQUEST', 'message': str(exc), 'recoverable': True}}
+
+
+@mcp.tool()
+def wrapper_artwork_create(artwork_id: str, title: str) -> dict[str, Any]:
+    """Create a wrapper artwork (slug id) whose AI/manual/quick versions are tracked with content hashes."""
+    try:
+        return _ok(wrapper_store.create(artwork_id, title).as_dict())
+    except WrapperError as exc:
+        return {'ok': False, 'error': {'code': 'INVALID_WRAPPER_REQUEST', 'message': str(exc), 'recoverable': True}}
+
+
+@mcp.tool()
+def wrapper_artwork_status(artwork_id: str) -> dict[str, Any]:
+    """Return a wrapper artwork with its full AI/manual/quick version history and current version."""
+    try:
+        return _ok(wrapper_store.get(artwork_id).as_dict())
+    except WrapperError as exc:
+        return {'ok': False, 'error': {'code': 'WRAPPER_NOT_FOUND', 'message': str(exc), 'recoverable': True}}
+
+
+@mcp.tool()
+def wrapper_artwork_list() -> dict[str, Any]:
+    """List wrapper artworks with current version and origin."""
+    return _ok(wrapper_store.list())
+
+
+@mcp.tool()
+def wrapper_version_record(artwork_id: str, origin: str, editable_path: str | None = None, preview_path: str | None = None, prompt: str = "", note: str = "") -> dict[str, Any]:
+    """Record a new artwork version (origin ai/manual/quick/import) from an XCF and/or preview under the allowed roots, hashed for later manual-save detection."""
+    try:
+        editable = str(policy.resolve(editable_path, must_exist=True)) if editable_path else None
+        preview = str(policy.resolve(preview_path, must_exist=True)) if preview_path else None
+        version = wrapper_store.record_version(artwork_id, origin=origin, editable_path=editable, preview_path=preview, prompt=prompt, note=note)
+        return _ok(asdict(version))
+    except WrapperError as exc:
+        return {'ok': False, 'error': {'code': 'INVALID_WRAPPER_REQUEST', 'message': str(exc), 'recoverable': True}}
+    except GimpMcpError as exc:
+        return exc.as_dict()
+
+
+@mcp.tool()
+def wrapper_manual_reimport(artwork_id: str, note: str = "") -> dict[str, Any]:
+    """Pick up a manual GIMP save: if the current XCF hash changed, it becomes a new manual version the next AI prompt continues from; unchanged is an honest no-op."""
+    try:
+        return _ok(wrapper_store.manual_reimport(artwork_id, note=note))
+    except WrapperError as exc:
+        return {'ok': False, 'error': {'code': 'INVALID_WRAPPER_REQUEST', 'message': str(exc), 'recoverable': True}}
+
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO)
