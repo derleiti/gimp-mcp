@@ -247,3 +247,28 @@ visible bridge appears, new bridge requests prefer it automatically.
 ### systemd service / Control Center
 
 The recommended server runtime is the per-user `gimp-mcp.service`. The Control Center can install or repair it, enable/disable login autostart, start, stop and restart it, and show its journal. The service is independent from the GUI: closing the Control Center does not stop MCP or its headless GIMP workers. Runtime bind/auth/GIMP settings are loaded from `~/.local/state/gimp-mcp/control.json` each time the service starts.
+
+## Wrapper prototype (Android / PC / Horizon OS)
+
+One artwork, edited by AI and manually in a loop: known AI models connect
+through the existing provider/TriForce layer, images are created by
+prompting, and a finished image can be edited further by the AI, by basic
+media quick-tools above the prompt, or manually in GIMP. Opening the XCF in
+GIMP, editing and saving is picked up by content hash
+(`wrapper_manual_reimport`) and becomes the version the next AI prompt
+continues from. XCF is the editable state, PNG/JPG/WebP the preview; every
+AI/manual/quick step is a hashed version (`wrapper_artwork_status`).
+
+The MCP server stays on localhost (`127.0.0.1`). Android/Horizon clients are
+remote control + preview; the PC with GIMP is the render host. AI commands
+from the network must arrive through an authenticated relay
+(TriForce/Helper) and the wrapper validation, never through an
+unauthenticated network bind: `validate_bind` refuses non-loopback binds
+without explicit opt-in and token. Rendering is an async artwork job the
+client polls, because a render can exceed a synchronous MCP timeout.
+
+Prototype tools: `wrapper_quick_tools`, `wrapper_plan`,
+`wrapper_artwork_create`, `wrapper_artwork_status`, `wrapper_artwork_list`,
+`wrapper_version_record`, `wrapper_manual_reimport`. Core logic lives in
+`src/gimp_mcp/wrapper.py` (platform-neutral, unit-tested); native
+Android/Horizon clients and a touch editor are follow-up slices.

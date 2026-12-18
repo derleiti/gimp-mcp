@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Wrapper prototype (AI + manual editing loop)
+- Added platform-neutral wrapper core (`wrapper.py`): quick-tool registry
+  above the AI prompt (existing semantic tools only), artwork version
+  history with content hashes, manual GIMP save reimport by hash, prompt
+  request validation and bounded client plan for Android/PC/Horizon.
+- Localhost rule encoded: non-loopback binds are refused without explicit
+  opt-in and token; remote AI commands go through an authenticated relay.
+- New MCP tools: `wrapper_quick_tools`, `wrapper_plan`,
+  `wrapper_artwork_create/status/list`, `wrapper_version_record`,
+  `wrapper_manual_reimport`.
+
+
 ### Brumo Poster Factory
 - Added `poster_factory_plan` and `poster_factory_create` MCP tools: one
   validated recipe deterministically builds feed (1080x1080), story
