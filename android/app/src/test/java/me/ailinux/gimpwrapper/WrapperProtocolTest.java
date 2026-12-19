@@ -102,7 +102,11 @@ public class WrapperProtocolTest {
 
         assertTrue(WrapperProtocol.isTerminalJobState("completed"));
         assertTrue(WrapperProtocol.isTerminalJobState(" FAILED "));
+        assertTrue(WrapperProtocol.isTerminalJobState("stalled"));
         assertFalse(WrapperProtocol.isTerminalJobState("running"));
+        assertFalse(WrapperProtocol.isTerminalJobState("paused"));
+        assertTrue(WrapperProtocol.isPausedJobState(" PAUSED "));
+        assertFalse(WrapperProtocol.isPausedJobState("running"));
         assertFalse(WrapperProtocol.isTerminalJobState(null));
     }
 
@@ -130,6 +134,37 @@ public class WrapperProtocolTest {
                 body.replace("iVBORw0KGgo=", "not base64!!")));
         expectInvalid(() -> WrapperProtocol.parsePreviewPayload(""));
         expectInvalid(() -> WrapperProtocol.parsePreviewPayload(null));
+    }
+
+    @Test
+    public void jobSnapshotParsingValidatesDisplayedFields() {
+        String body = "{\"result\":{\"structuredContent\":{\"ok\":true,\"data\":{"
+                + "\"job_id\":\"abc123\",\"status\":\"running\",\"progress\":42.5,"
+                + "\"current_step\":3,\"total_steps\":7,"
+                + "\"queue\":{\"state\":\"queued\",\"queue_position\":2},"
+                + "\"error\":null}}}}";
+        WrapperProtocol.JobSnapshot snapshot =
+                WrapperProtocol.parseJobSnapshot(body);
+        assertEquals("abc123", snapshot.jobId);
+        assertEquals("running", snapshot.status);
+        assertEquals(42.5, snapshot.progress, 0.001);
+        assertEquals(3, snapshot.currentStep);
+        assertEquals(7, snapshot.totalSteps);
+        assertEquals(2, snapshot.queuePosition);
+        assertFalse(snapshot.terminal());
+        assertFalse(snapshot.paused());
+
+        WrapperProtocol.JobSnapshot failed = WrapperProtocol.parseJobSnapshot(
+                body.replace("\"running\"", "\"failed\"")
+                        .replace("\"error\":null", "\"error\":\"render failed\""));
+        assertTrue(failed.terminal());
+        assertEquals("render failed", failed.error);
+
+        expectInvalid(() -> WrapperProtocol.parseJobSnapshot("{}"));
+        expectInvalid(() -> WrapperProtocol.parseJobSnapshot(
+                "{\"job_id\":\"x\"}"));
+        expectInvalid(() -> WrapperProtocol.parseJobSnapshot(""));
+        expectInvalid(() -> WrapperProtocol.parseJobSnapshot(null));
     }
 
     private static void expectInvalid(Runnable action) {

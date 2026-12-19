@@ -412,10 +412,14 @@ def build_wrapper_plan(request: dict[str, Any]) -> dict[str, Any]:
         steps.append({"step": "quick_tool", "id": quick_id, "tool": tool["tool"],
                       "detail": f"basic media tool above the prompt: {tool['label']}"})
     steps += [
-        {"step": "ai_job", "tool": "artwork_job_create",
-         "detail": "async job: model returns a validated semantic plan, never raw Python/shell"},
+        {"step": "ai_job_create", "tool": "artwork_job_create",
+         "detail": "persist the async job; model returns a validated semantic plan, never raw Python/shell"},
+        {"step": "ai_job_start", "tool": "artwork_job_start",
+         "detail": "queue on the bounded background worker and return immediately; duplicate starts are idempotent"},
         {"step": "poll_job", "tool": "artwork_job_status",
-         "detail": "poll until done; renders can exceed a synchronous MCP timeout"},
+         "detail": "poll until terminal; renders can exceed a synchronous MCP timeout"},
+        {"step": "job_result", "tool": "artwork_job_result",
+         "detail": "fetch the terminal status/error/result summary without host paths"},
         {"step": "preview", "tool": "preview_render",
          "detail": "show the finished image in the app"},
         {"step": "record_version", "tool": "wrapper_version_record",

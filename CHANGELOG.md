@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+### Async jobs + Android UI fixes (Slice 1)
+- Added a bounded single-worker background job runner: `artwork_job_start`
+  / `job_start` queue artwork and Poster Factory jobs and return
+  immediately; `artwork_job_status` / `job_status` poll persistent state,
+  queue position and progress; `artwork_job_result` / `job_result` return
+  the terminal sanitized result. Duplicate starts and
+  `client_request_id` create retries are idempotent, queue-full is a
+  structured recoverable error, queued cancellation never executes, and
+  restart recovery parks non-terminal work as paused instead of silently
+  rerunning it.
+- Added `poster_factory_job_create`: recipe validation and the
+  existing-output refusal happen before queueing; the render then runs as
+  a persistent poster job with filename/hash/size result evidence.
+  Synchronous `artwork_job_run` / `poster_factory_create` remain as
+  explicitly labelled legacy tools. Public job views strip host paths,
+  payloads and secrets.
+- Android: **Start async job** + **Poll job** with backoff, job ID/status/
+  progress/queue display and lifecycle cancellation; fixed the Pixel UI
+  defects from 2026-12-19 (status-bar inset, visible field labels,
+  quick tools in wrapping rows, weighted action buttons so Load preview
+  is no longer squeezed vertically).
+
 ### Wrapper preview download (Android + host)
 - Added `wrapper_preview_get` MCP tool: returns the recorded preview
   (PNG/JPG/WebP, max 1 MiB) of an artwork version as base64. Only the

@@ -11,7 +11,6 @@ import android.view.View;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.ImageView;
-import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -33,8 +32,10 @@ import java.util.concurrent.Executors;
  * validates and sends wrapper_plan / wrapper_quick_tools /
  * wrapper_manual_reimport requests, downloads the recorded preview of an
  * artwork version (wrapper_preview_get, bounded base64) and shows it.
- * It does not render, does not hold a model key, and does not pretend a
- * plan is a finished image: the async render job is the next slice.
+ * Slice 1 adds async artwork jobs: start returns immediately, then the
+ * phone polls job status/result with backoff instead of blocking on a
+ * render that can outlive the MCP timeout. It does not render locally,
+ * does not hold a model key, and does not pretend a plan is an image.
  */
 public class MainActivity extends Activity {
 
@@ -42,6 +43,7 @@ public class MainActivity extends Activity {
     private static final String KEY_ENDPOINT = "endpoint";
     private static final String KEY_TOKEN = "token";
     private static final String KEY_ARTWORK = "artwork_id";
+    private static final String KEY_JOB = "job_id";
     // Loopback default: adb reverse / SSH tunnel to the PC host.
     private static final String DEFAULT_ENDPOINT = "http://127.0.0.1:8765/mcp";
 
@@ -53,11 +55,13 @@ public class MainActivity extends Activity {
     private EditText tokenField;
     private EditText artworkField;
     private EditText promptField;
+    private EditText jobField;
     private TextView statusView;
     private TextView previewView;
     private ImageView previewImage;
     private Button modeButton;
     private boolean editMode = false;
+    private volatile int pollGeneration = 0;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -68,6 +72,12 @@ public class MainActivity extends Activity {
         root.setOrientation(LinearLayout.VERTICAL);
         int pad = dp(16);
         root.setPadding(pad, pad, pad, pad);
+        // Pixel screenshot 2026-12-19: title overlapped the status bar.
+        root.setOnApplyWindowInsetsListener((view, insets) -> {
+            view.setPadding(pad, pad + insets.getSystemWindowInsetTop(),
+                    pad, pad + insets.getSystemWindowInsetBottom());
+            return insets;
+        });
 
         TextView title = new TextView(this);
         title.setText("GIMP Wrapper — Android prototype");
@@ -79,15 +89,20 @@ public class MainActivity extends Activity {
                 + "MCP stays on localhost there, AI commands go through the wrapper.");
         root.addView(subtitle);
 
-        endpointField = field("Wrapper endpoint (loopback tunnel or HTTPS relay)",
+        root.addView(label("Wrapper endpoint (loopback tunnel or HTTPS relay)"));
+        endpointField = field("http://127.0.0.1:8765/mcp",
                 prefs.getString(KEY_ENDPOINT, DEFAULT_ENDPOINT), false);
         root.addView(endpointField);
-        tokenField = field("Token (required for non-loopback, never logged)",
-                prefs.getString(KEY_TOKEN, ""), true);
+        root.addView(label("Token (required for non-loopback, never logged)"));
+        tokenField = field("Token", prefs.getString(KEY_TOKEN, ""), true);
         root.addView(tokenField);
-        artworkField = field("Artwork slug (needed for edit mode)",
+        root.addView(label("Artwork slug (needed for edit mode / preview)"));
+        artworkField = field("artwork-slug",
                 prefs.getString(KEY_ARTWORK, ""), false);
         root.addView(artworkField);
+        root.addView(label("Async job ID (filled by Start async job)"));
+        jobField = field("job id", prefs.getString(KEY_JOB, ""), false);
+        root.addView(jobField);
 
         previewView = new TextView(this);
         previewView.setText("[ preview: no artwork loaded yet ]");
@@ -104,55 +119,67 @@ public class MainActivity extends Activity {
         TextView quickLabel = new TextView(this);
         quickLabel.setText("Quick tools (tap to include in the next request):");
         root.addView(quickLabel);
-        HorizontalScrollView quickScroll = new HorizontalScrollView(this);
-        LinearLayout quickBar = new LinearLayout(this);
-        quickBar.setOrientation(LinearLayout.HORIZONTAL);
-        for (WrapperProtocol.QuickTool tool : WrapperProtocol.quickTools()) {
-            Button button = new Button(this);
-            button.setText(tool.label);
-            button.setOnClickListener(v -> toggleQuickTool(tool, button));
-            quickBar.addView(button);
+        // Two wrapping rows instead of one row running off the right edge.
+        List<WrapperProtocol.QuickTool> tools = WrapperProtocol.quickTools();
+        for (int rowStart = 0; rowStart < tools.size(); rowStart += 3) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            for (int i = rowStart; i < Math.min(rowStart + 3, tools.size()); i++) {
+                WrapperProtocol.QuickTool tool = tools.get(i);
+                Button button = weightedButton(tool.label);
+                button.setTextSize(12);
+                button.setOnClickListener(v -> toggleQuickTool(tool, button));
+                row.addView(button);
+            }
+            root.addView(row);
         }
-        quickScroll.addView(quickBar);
-        root.addView(quickScroll);
 
-        promptField = field("AI prompt — create or edit the artwork", "", false);
+        root.addView(label("AI prompt — create or edit the artwork"));
+        promptField = field("a bear with honey", "", false);
         promptField.setMinLines(3);
         root.addView(promptField);
 
         LinearLayout actions = new LinearLayout(this);
         actions.setOrientation(LinearLayout.HORIZONTAL);
-        modeButton = new Button(this);
-        modeButton.setText("Mode: create");
+        modeButton = weightedButton("Mode: create");
         modeButton.setOnClickListener(v -> {
             editMode = !editMode;
             modeButton.setText(editMode ? "Mode: edit" : "Mode: create");
         });
         actions.addView(modeButton);
 
-        Button send = new Button(this);
-        send.setText("Send plan request");
+        Button send = weightedButton("Send plan request");
         send.setOnClickListener(v -> sendPlan());
         actions.addView(send);
         root.addView(actions);
 
+        LinearLayout jobActions = new LinearLayout(this);
+        jobActions.setOrientation(LinearLayout.HORIZONTAL);
+        Button startJob = weightedButton("Start async job");
+        startJob.setOnClickListener(v -> startAsyncJob());
+        jobActions.addView(startJob);
+        Button pollJob = weightedButton("Poll job");
+        pollJob.setOnClickListener(v -> pollJobFromField());
+        jobActions.addView(pollJob);
+        root.addView(jobActions);
+
         LinearLayout secondary = new LinearLayout(this);
         secondary.setOrientation(LinearLayout.HORIZONTAL);
-        Button quickTools = new Button(this);
-        quickTools.setText("Host quick tools");
+        Button quickTools = weightedButton("Host quick tools");
         quickTools.setOnClickListener(v -> callSimple("wrapper_quick_tools", "{}"));
         secondary.addView(quickTools);
 
-        Button reimport = new Button(this);
-        reimport.setText("Manual save reimport");
+        Button reimport = weightedButton("Manual reimport");
         reimport.setOnClickListener(v -> manualReimport());
         secondary.addView(reimport);
 
-        Button loadPreview = new Button(this);
-        loadPreview.setText("Load preview");
-        loadPreview.setOnClickListener(v -> loadPreview());
-        secondary.addView(loadPreview);
         root.addView(secondary);
+        LinearLayout previewRow = new LinearLayout(this);
+        previewRow.setOrientation(LinearLayout.HORIZONTAL);
+        Button loadPreview = weightedButton("Load preview");
+        loadPreview.setOnClickListener(v -> loadPreview());
+        previewRow.addView(loadPreview);
+        root.addView(previewRow);
 
         statusView = new TextView(this);
         statusView.setText("Ready. Nothing sent yet.");
@@ -166,6 +193,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        pollGeneration++;
         worker.shutdownNow();
         super.onDestroy();
     }
@@ -179,6 +207,23 @@ public class MainActivity extends Activity {
                     | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         }
         return edit;
+    }
+
+    private TextView label(String text) {
+        TextView view = new TextView(this);
+        view.setText(text);
+        view.setTextSize(13);
+        view.setPadding(0, dp(10), 0, dp(2));
+        return view;
+    }
+
+    private Button weightedButton(String text) {
+        Button button = new Button(this);
+        button.setText(text);
+        button.setMinHeight(dp(48));
+        button.setLayoutParams(new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        return button;
     }
 
     private int dp(int value) {
@@ -201,6 +246,7 @@ public class MainActivity extends Activity {
                 .putString(KEY_ENDPOINT, endpointField.getText().toString().trim())
                 .putString(KEY_TOKEN, tokenField.getText().toString())
                 .putString(KEY_ARTWORK, artworkField.getText().toString().trim())
+                .putString(KEY_JOB, jobField.getText().toString().trim())
                 .apply();
     }
 
@@ -230,6 +276,136 @@ public class MainActivity extends Activity {
                 showError(e);
             }
         });
+    }
+
+    private void startAsyncJob() {
+        final String endpoint = endpointField.getText().toString();
+        final String token = tokenField.getText().toString();
+        final WrapperProtocol.PromptRequest request;
+        try {
+            WrapperProtocol.validateEndpoint(endpoint, token);
+            request = WrapperProtocol.validatePrompt(
+                    promptField.getText().toString(), "create", null,
+                    new ArrayList<>(selectedQuickTools));
+        } catch (IllegalArgumentException e) {
+            setStatus("Not sent: " + e.getMessage());
+            return;
+        }
+        savePrefs();
+        String requestId = "android-" + System.currentTimeMillis();
+        String args = "{\"prompt\":" + WrapperProtocol.jsonString(request.prompt)
+                + ",\"provider\":\"triforce\",\"model\":\"\",\"mode\":\"auto\""
+                + ",\"client_request_id\":" + WrapperProtocol.jsonString(requestId)
+                + ",\"start\":true}";
+        setStatus("Starting async artwork job (returns immediately, then polling)…");
+        worker.execute(() -> {
+            try {
+                WrapperClient.Result result =
+                        client.callTool(endpoint, token, "artwork_job_create", args);
+                if (!showJobSnapshot("artwork_job_create", result)) {
+                    return;
+                }
+                WrapperProtocol.JobSnapshot snapshot =
+                        WrapperProtocol.parseJobSnapshot(result.body);
+                if (!snapshot.terminal() && !snapshot.paused()) {
+                    pollJob(endpoint, token, snapshot.jobId, ++pollGeneration);
+                }
+            } catch (Exception e) {
+                showError(e);
+            }
+        });
+    }
+
+    private void pollJobFromField() {
+        String jobId = jobField.getText().toString().trim();
+        if (jobId.isEmpty()) {
+            setStatus("Not sent: polling needs a job ID.");
+            return;
+        }
+        final String endpoint = endpointField.getText().toString();
+        final String token = tokenField.getText().toString();
+        try {
+            WrapperProtocol.validateEndpoint(endpoint, token);
+        } catch (IllegalArgumentException e) {
+            setStatus("Not sent: " + e.getMessage());
+            return;
+        }
+        savePrefs();
+        int generation = ++pollGeneration;
+        worker.execute(() -> pollJob(endpoint, token, jobId, generation));
+    }
+
+    private void pollJob(String endpoint, String token, String jobId,
+                         int generation) {
+        String args = "{\"job_id\":" + WrapperProtocol.jsonString(jobId) + "}";
+        for (int attempt = 0; attempt < 120; attempt++) {
+            if (generation != pollGeneration || Thread.currentThread().isInterrupted()) {
+                return;
+            }
+            try {
+                WrapperClient.Result result =
+                        client.callTool(endpoint, token, "job_status", args);
+                if (!showJobSnapshot("job_status", result)) {
+                    return;
+                }
+                WrapperProtocol.JobSnapshot snapshot =
+                        WrapperProtocol.parseJobSnapshot(result.body);
+                if (snapshot.terminal()) {
+                    WrapperClient.Result finalResult =
+                            client.callTool(endpoint, token, "job_result", args);
+                    showJobSnapshot("job_result", finalResult);
+                    return;
+                }
+                if (snapshot.paused()) {
+                    runOnUiThread(() -> setStatus("Job " + snapshot.jobId
+                            + " is paused and needs an explicit resume/start on the host."));
+                    return;
+                }
+                Thread.sleep(WrapperProtocol.pollDelayMillis(attempt));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            } catch (Exception e) {
+                showError(e);
+                return;
+            }
+        }
+        runOnUiThread(() -> setStatus("Polling stopped after the safety limit; "
+                + "the host job may still run. Tap Poll job to continue."));
+    }
+
+    private boolean showJobSnapshot(String toolName, WrapperClient.Result result) {
+        if (result.httpStatus < 200 || result.httpStatus >= 300
+                || result.isToolError()) {
+            showResult(toolName, result);
+            return false;
+        }
+        try {
+            WrapperProtocol.JobSnapshot snapshot =
+                    WrapperProtocol.parseJobSnapshot(result.body);
+            runOnUiThread(() -> {
+                jobField.setText(snapshot.jobId);
+                savePrefs();
+                String queue = snapshot.queuePosition >= 0
+                        ? " · queue " + snapshot.queuePosition : "";
+                String steps = snapshot.totalSteps > 0
+                        ? " · step " + snapshot.currentStep + "/" + snapshot.totalSteps : "";
+                String error = snapshot.error == null || snapshot.error.isEmpty()
+                        ? "" : "\nError: " + snapshot.error;
+                setStatus(toolName + " → job " + snapshot.jobId + " · "
+                        + snapshot.status + " · "
+                        + String.format(java.util.Locale.US, "%.0f%%", snapshot.progress)
+                        + steps + queue + error);
+                previewView.setText(snapshot.terminal()
+                        ? "[ job " + snapshot.status + " — Load preview when a version exists ]"
+                        : "[ job " + snapshot.status + " — polling host status ]");
+            });
+            return true;
+        } catch (IllegalArgumentException e) {
+            runOnUiThread(() -> setStatus(toolName
+                    + " answered, but the job status was refused: " + e.getMessage()));
+            return false;
+        }
     }
 
     private void manualReimport() {

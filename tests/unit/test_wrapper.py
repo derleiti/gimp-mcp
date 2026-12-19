@@ -59,11 +59,11 @@ def test_plan_create_and_edit_loop():
     create = build_wrapper_plan({"prompt": "poster", "platform": "android"})
     steps = [s["step"] for s in create["steps"]]
     assert steps[0] == "connect_localhost_mcp"
-    assert "ai_job" in steps and "poll_job" in steps and "record_version" in steps
+    assert steps.index("ai_job_create") < steps.index("ai_job_start") < steps.index("poll_job") < steps.index("job_result") < steps.index("record_version")
     edit = build_wrapper_plan({"prompt": "darker", "mode": "edit", "artwork_id": "brumo-1",
                                "quick_tools": ["brightness-contrast"]})
     edit_steps = [s["step"] for s in edit["steps"]]
-    assert edit_steps.index("manual_reimport") < edit_steps.index("ai_job")
+    assert edit_steps.index("manual_reimport") < edit_steps.index("ai_job_create")
     assert "quick_tool" in edit_steps
 
 
