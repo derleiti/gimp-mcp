@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import hmac, logging, os, shutil, time
+import hashlib, hmac, logging, os, shutil, threading, time
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Literal
@@ -17,7 +17,7 @@ from .operations import GimpOperations
 from .security import PathPolicy
 from .sessions import SessionManager
 from .live_bridge import LiveBridge
-from .jobs import JobManager
+from .jobs import BackgroundJobRunner, FINAL_STATES, JobManager, JobQueueFull, public_job_view
 from .prompt_runner import PromptRunner
 from .poster_factory import PosterRecipeError, build_poster_plan, run_poster_factory
 from .wrapper import WrapperError, WrapperStore, build_wrapper_plan, quick_tools
@@ -38,6 +38,8 @@ wrapper_store = WrapperStore(settings.state_dir / "wrapper")
 events = EventBus(settings.state_dir / "events.jsonl")
 providers = ProviderManager()
 jobs = JobManager(settings.state_dir / "jobs")
+job_runner = BackgroundJobRunner(jobs, max_queue=8)
+_job_submit_lock = threading.Lock()
 vision = VisionRenderer(
     default_grid=int(os.getenv("GIMP_MCP_VISION_GRID", "64")),
     max_frames=int(os.getenv("GIMP_MCP_VISION_FRAMES", "10")),
@@ -568,88 +570,363 @@ def _mcp_prompt_runner(endpoint: str | None = None) -> PromptRunner:
     return PromptRunner(jobs, providers.chat, client.call_tool, **opts)
 
 
+def _job_view(job: Any, *, include_result: bool = False) -> dict[str, Any]:
+    view = public_job_view(job, include_result=include_result)
+    view["queue"] = job_runner.snapshot(job.job_id)
+    view["terminal"] = job.status in FINAL_STATES or job.status == "stalled"
+    view["ready"] = view["terminal"]
+    return view
+
+
+def _job_not_found(job_id: str) -> dict[str, Any]:
+    return {"ok": False, "error": {"code": "JOB_NOT_FOUND", "message": f"Unknown job: {job_id}", "recoverable": False}}
+
+
+def _artwork_result_summary(job: Any) -> dict[str, Any]:
+    return {
+        "kind": "artwork",
+        "session_id": job.session_id,
+        "output_xcf": Path(job.output_xcf).name if job.output_xcf else None,
+        "output_image": Path(job.output_image).name if job.output_image else None,
+        "successful_mutations": job.successful_mutations,
+        "total_steps": job.total_steps,
+        "progress": job.progress,
+    }
+
+
+def _enrich_poster_result(result: dict[str, Any]) -> dict[str, Any]:
+    """Add filename/hash/size evidence for poster exports that exist."""
+    for completed in result.get("completed", []):
+        if not isinstance(completed, dict):
+            continue
+        for export in completed.get("exports", []):
+            if not isinstance(export, dict):
+                continue
+            raw_path = export.get("output") or export.get("output_path") or export.get("path")
+            if not raw_path:
+                continue
+            export["filename"] = Path(str(raw_path)).name
+            try:
+                path = policy.resolve(str(raw_path), must_exist=True)
+                if path.is_file():
+                    digest = hashlib.sha256()
+                    with path.open("rb") as handle:
+                        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                            digest.update(chunk)
+                    export["sha256"] = digest.hexdigest()
+                    export["size_bytes"] = path.stat().st_size
+            except Exception:
+                # The render result remains authoritative; missing hash
+                # evidence must not turn a completed render into a failure.
+                pass
+    return result
+
+
+def _execute_poster_job(job_id: str) -> None:
+    job = jobs.get(job_id)
+    recipe = dict((job.payload or {}).get("recipe") or {})
+    planned = poster_factory_plan(recipe)
+    if not planned.get("ok"):
+        error = planned.get("error") or {}
+        jobs.update(
+            job,
+            status="failed",
+            finished_at=time.time(),
+            error=str(error.get("message") or "invalid poster recipe"),
+            error_code=str(error.get("code") or "INVALID_POSTER_RECIPE"),
+            result={"kind": "poster", "ok": False, "completed": []},
+        )
+        return
+    plan = planned["data"]
+    recipe = plan["recipe"]
+    total_steps = sum(len(fmt.get("steps", [])) for fmt in plan.get("formats", []))
+    jobs.start(job)
+    jobs.update(job, status="running", current_step=0, total_steps=total_steps, progress=0.0)
+
+    def dispatch(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        jobs.checkpoint(job_id)
+        result = _studio_tool_call(name, arguments)
+        current = min(total_steps, job.current_step + 1)
+        jobs.update(
+            job,
+            current_step=current,
+            progress=(100.0 * current / total_steps if total_steps else 0.0),
+            last_activity_at=time.time(),
+        )
+        return result
+
+    result = _enrich_poster_result(run_poster_factory(recipe, dispatch))
+    result = {"kind": "poster", **result}
+    if result.get("ok"):
+        jobs.update(
+            job,
+            status="completed",
+            progress=100.0,
+            finished_at=time.time(),
+            error=None,
+            error_code=None,
+            result=result,
+        )
+    else:
+        failed = result.get("failed") if isinstance(result.get("failed"), dict) else {}
+        error = failed.get("error") if isinstance(failed.get("error"), dict) else {}
+        jobs.update(
+            job,
+            status="failed",
+            finished_at=time.time(),
+            error=str(error.get("message") or failed or "poster factory failed")[:2000],
+            error_code=str(error.get("code") or "POSTER_FACTORY_FAILED"),
+            result=result,
+        )
+
+
+def _execute_job(job_id: str) -> None:
+    job = jobs.get(job_id)
+    if job.kind == "poster":
+        _execute_poster_job(job_id)
+        return
+    result = _mcp_prompt_runner().run(job)
+    if result.status == "completed":
+        jobs.update(result, result=_artwork_result_summary(result), error_code=None)
+    elif result.status in {"failed", "stalled"} and not result.error_code:
+        jobs.update(
+            result,
+            error_code="JOB_STALLED" if result.status == "stalled" else "JOB_FAILED",
+            result=_artwork_result_summary(result),
+        )
+
+
+def _submit_job(job: Any) -> dict[str, Any]:
+    """Queue one job exactly once and return immediately."""
+    if job.status in FINAL_STATES:
+        return {
+            "ok": False,
+            "data": _job_view(job, include_result=True),
+            "error": {
+                "code": "JOB_ALREADY_FINISHED",
+                "message": f"Job {job.job_id} is already {job.status}",
+                "recoverable": False,
+            },
+        }
+    with _job_submit_lock:
+        snapshot = job_runner.snapshot(job.job_id)
+        if snapshot["state"] in {"queued", "running"}:
+            view = _job_view(job)
+            view["submission"] = {
+                "accepted": True,
+                "duplicate": True,
+                "state": snapshot["state"],
+                "queue_position": snapshot["queue_position"],
+            }
+            return _ok(view)
+        jobs.queue(job)
+        try:
+            submission = job_runner.submit(job.job_id, lambda: _execute_job(job.job_id))
+        except JobQueueFull as exc:
+            jobs.update(job, status="paused", error=str(exc), error_code="JOB_QUEUE_FULL")
+            return {
+                "ok": False,
+                "data": _job_view(job),
+                "error": {"code": "JOB_QUEUE_FULL", "message": str(exc), "recoverable": True},
+            }
+        view = _job_view(job)
+        view["submission"] = submission
+        return _ok(view)
+
+
 @mcp.tool()
-def artwork_job_create(prompt: str, provider: str = "triforce", model: str = "", mode: Literal["auto", "live", "batch"] = "auto", session_id: str | None = None) -> dict[str, Any]:
-    """Create and persist an AI-to-GIMP artwork job without running it yet."""
+def artwork_job_create(
+    prompt: str,
+    provider: str = "triforce",
+    model: str = "",
+    mode: Literal["auto", "live", "batch"] = "auto",
+    session_id: str | None = None,
+    client_request_id: str | None = None,
+    start: bool = False,
+) -> dict[str, Any]:
+    """Create and persist an AI-to-GIMP artwork job. With start=true it is queued on the bounded background worker and returns immediately; otherwise call artwork_job_start. client_request_id makes create retries idempotent."""
     try:
-        job = jobs.create(prompt, provider, model, mode, session_id)
-        return _ok(asdict(job))
+        job = jobs.create(
+            prompt,
+            provider,
+            model,
+            mode,
+            session_id,
+            client_request_id=client_request_id,
+        )
+        if start and job.status not in FINAL_STATES:
+            return _submit_job(job)
+        return _ok(_job_view(job))
     except Exception as exc:
         return {"ok": False, "error": {"code": "JOB_CREATE_FAILED", "message": str(exc), "recoverable": True}}
 
 
 @mcp.tool()
-def artwork_job_status(job_id: str) -> dict[str, Any]:
-    """Return persistent artwork-job state and progress."""
+def artwork_job_start(job_id: str) -> dict[str, Any]:
+    """Queue an artwork or poster job on the single bounded background worker and return immediately. Duplicate starts are idempotent; poll artwork_job_status and fetch artwork_job_result when terminal."""
     try:
-        return _ok(asdict(jobs.get(job_id)))
+        return _submit_job(jobs.get(job_id))
     except KeyError:
-        return {"ok": False, "error": {"code": "JOB_NOT_FOUND", "message": f"Unknown job: {job_id}", "recoverable": False}}
+        return _job_not_found(job_id)
+
+
+@mcp.tool()
+def job_start(job_id: str) -> dict[str, Any]:
+    """Generic alias for artwork_job_start; works for artwork and poster jobs."""
+    return artwork_job_start(job_id)
+
+
+@mcp.tool()
+def artwork_job_status(job_id: str) -> dict[str, Any]:
+    """Return persistent job state, progress and queue position without host paths or secrets."""
+    try:
+        return _ok(_job_view(jobs.get(job_id)))
+    except KeyError:
+        return _job_not_found(job_id)
+
+
+@mcp.tool()
+def job_status(job_id: str) -> dict[str, Any]:
+    """Generic alias for artwork_job_status; works for artwork and poster jobs."""
+    return artwork_job_status(job_id)
+
+
+@mcp.tool()
+def artwork_job_result(job_id: str) -> dict[str, Any]:
+    """Return ready=false while a job is queued/running/paused, otherwise the terminal status, error and sanitized result summary."""
+    try:
+        job = jobs.get(job_id)
+        return _ok(_job_view(job, include_result=True))
+    except KeyError:
+        return _job_not_found(job_id)
+
+
+@mcp.tool()
+def job_result(job_id: str) -> dict[str, Any]:
+    """Generic alias for artwork_job_result; works for artwork and poster jobs."""
+    return artwork_job_result(job_id)
 
 
 @mcp.tool()
 def artwork_job_list() -> dict[str, Any]:
-    """List persisted artwork jobs, newest active jobs first."""
-    return _ok([asdict(x) for x in jobs.list()])
+    """List persisted artwork and poster jobs, newest first, without host paths or secrets."""
+    return _ok([_job_view(job) for job in jobs.list()])
+
+
+def _sync_job_guard(job: Any) -> dict[str, Any] | None:
+    if job.kind != "artwork":
+        return {
+            "ok": False,
+            "data": _job_view(job),
+            "error": {
+                "code": "JOB_KIND_MISMATCH",
+                "message": "Poster jobs run through artwork_job_start/job_start, not the synchronous artwork runner",
+                "recoverable": True,
+            },
+        }
+    snapshot = job_runner.snapshot(job.job_id)
+    if snapshot["state"] in {"queued", "running"}:
+        return {
+            "ok": False,
+            "data": _job_view(job),
+            "error": {
+                "code": "JOB_ALREADY_RUNNING",
+                "message": "Job is already queued/running in the background; poll artwork_job_status",
+                "recoverable": True,
+            },
+        }
+    return None
 
 
 @mcp.tool()
 def artwork_job_run(job_id: str) -> dict[str, Any]:
-    """Run a queued/paused artwork job through the selected AI provider and semantic GIMP tools."""
+    """Synchronous legacy runner: blocks until the artwork job finishes and can exceed an MCP timeout. Prefer artwork_job_start + status/result polling."""
     try:
         job = jobs.get(job_id)
+        guard = _sync_job_guard(job)
+        if guard is not None:
+            return guard
         result = _mcp_prompt_runner().run(job)
-        return _ok(asdict(result)) if result.status == "completed" else {"ok": False, "data": asdict(result), "error": {"code": "JOB_FAILED", "message": result.error or result.status, "recoverable": result.status != "cancelled"}}
+        if result.status == "completed":
+            jobs.update(result, result=_artwork_result_summary(result), error_code=None)
+            return _ok(_job_view(result, include_result=True))
+        return {
+            "ok": False,
+            "data": _job_view(result, include_result=True),
+            "error": {
+                "code": result.error_code or "JOB_FAILED",
+                "message": result.error or result.status,
+                "recoverable": result.status != "cancelled",
+            },
+        }
     except KeyError:
-        return {"ok": False, "error": {"code": "JOB_NOT_FOUND", "message": f"Unknown job: {job_id}", "recoverable": False}}
+        return _job_not_found(job_id)
 
 
 @mcp.tool()
 def artwork_job_pause(job_id: str) -> dict[str, Any]:
-    """Cooperatively pause an artwork job at the next safe step boundary."""
+    """Cooperatively pause a job. Queued work will not start; running work pauses at the next safe checkpoint."""
     try:
-        return _ok(asdict(jobs.pause(job_id)))
+        return _ok(_job_view(jobs.pause(job_id)))
     except KeyError:
-        return {"ok": False, "error": {"code": "JOB_NOT_FOUND", "message": f"Unknown job: {job_id}", "recoverable": False}}
+        return _job_not_found(job_id)
 
 
 @mcp.tool()
 def artwork_job_resume(job_id: str) -> dict[str, Any]:
-    """Clear the pause flag for an artwork job. Call artwork_job_run to continue execution."""
+    """Resume a paused/recovered job by queueing it on the background worker; returns immediately."""
     try:
-        return _ok(asdict(jobs.resume(job_id)))
+        job = jobs.get(job_id)
+        if job.status == "paused":
+            jobs.resume(job_id)
+        return _submit_job(job)
     except KeyError:
-        return {"ok": False, "error": {"code": "JOB_NOT_FOUND", "message": f"Unknown job: {job_id}", "recoverable": False}}
+        return _job_not_found(job_id)
 
 
 @mcp.tool()
 def artwork_job_cancel(job_id: str) -> dict[str, Any]:
-    """Cancel an artwork job at the next safe step boundary."""
+    """Cancel a job. Queued work never starts; running work stops cooperatively at the next checkpoint."""
     try:
-        return _ok(asdict(jobs.cancel(job_id)))
+        return _ok(_job_view(jobs.cancel(job_id), include_result=True))
     except KeyError:
-        return {"ok": False, "error": {"code": "JOB_NOT_FOUND", "message": f"Unknown job: {job_id}", "recoverable": False}}
+        return _job_not_found(job_id)
 
 
 @mcp.tool()
 def artwork_followup(job_id: str, prompt: str) -> dict[str, Any]:
-    """Apply a follow-up art direction to the existing session and preserve undo history."""
+    """Synchronous legacy follow-up on an existing artwork session. It blocks; background follow-up jobs are a later slice."""
     try:
-        result = _mcp_prompt_runner().followup(jobs.get(job_id), prompt)
-        return _ok(asdict(result)) if result.status == "completed" else {"ok": False, "data": asdict(result), "error": {"code": "JOB_FAILED", "message": result.error or result.status, "recoverable": True}}
+        job = jobs.get(job_id)
+        guard = _sync_job_guard(job)
+        if guard is not None:
+            return guard
+        result = _mcp_prompt_runner().followup(job, prompt)
+        return _ok(_job_view(result, include_result=True)) if result.status == "completed" else {
+            "ok": False,
+            "data": _job_view(result, include_result=True),
+            "error": {"code": result.error_code or "JOB_FAILED", "message": result.error or result.status, "recoverable": True},
+        }
     except KeyError:
-        return {"ok": False, "error": {"code": "JOB_NOT_FOUND", "message": f"Unknown job: {job_id}", "recoverable": False}}
+        return _job_not_found(job_id)
 
 
 @mcp.tool()
 def artwork_make_it_cooler(job_id: str, preset: str = "Make it cooler") -> dict[str, Any]:
-    """Ask the selected model for a few targeted improvements and execute them through safe semantic GIMP actions."""
+    """Synchronous legacy improvement pass on an existing artwork session. It blocks; prefer background jobs for long work."""
     try:
-        result = _mcp_prompt_runner().make_it_cooler(jobs.get(job_id), preset)
-        return _ok(asdict(result)) if result.status == "completed" else {"ok": False, "data": asdict(result), "error": {"code": "JOB_FAILED", "message": result.error or result.status, "recoverable": True}}
+        job = jobs.get(job_id)
+        guard = _sync_job_guard(job)
+        if guard is not None:
+            return guard
+        result = _mcp_prompt_runner().make_it_cooler(job, preset)
+        return _ok(_job_view(result, include_result=True)) if result.status == "completed" else {
+            "ok": False,
+            "data": _job_view(result, include_result=True),
+            "error": {"code": result.error_code or "JOB_FAILED", "message": result.error or result.status, "recoverable": True},
+        }
     except KeyError:
-        return {"ok": False, "error": {"code": "JOB_NOT_FOUND", "message": f"Unknown job: {job_id}", "recoverable": False}}
-
+        return _job_not_found(job_id)
 
 
 @mcp.tool()
@@ -672,7 +949,7 @@ def poster_factory_plan(recipe: dict[str, Any]) -> dict[str, Any]:
 
 @mcp.tool()
 def poster_factory_create(recipe: dict[str, Any]) -> dict[str, Any]:
-    """Create Brumo posters (1080x1080 feed, 1080x1920 story, 1200x630 link) from one validated recipe, exporting XCF+PNG+JPG per format. Existing outputs are refused before any GIMP work unless recipe overwrite=true. Stops at the first failed step and reports completed formats."""
+    """Synchronous legacy Poster Factory: blocks for the whole render and can exceed an MCP timeout. Prefer poster_factory_job_create. Create Brumo posters (1080x1080 feed, 1080x1920 story, 1200x630 link) from one validated recipe, exporting XCF+PNG+JPG per format. Existing outputs are refused before any GIMP work unless recipe overwrite=true. Stops at the first failed step and reports completed formats."""
     planned = poster_factory_plan(recipe)
     if not planned.get('ok'):
         return planned
@@ -685,6 +962,43 @@ def poster_factory_create(recipe: dict[str, Any]) -> dict[str, Any]:
     if result.get('ok'):
         return _ok(result)
     return {'ok': False, 'data': result, 'error': {'code': 'POSTER_FACTORY_FAILED', 'message': str(result.get('failed', {})), 'recoverable': True}}
+
+def _poster_existing_output(plan: dict[str, Any]) -> str | None:
+    if plan["recipe"].get("overwrite"):
+        return None
+    existing = [path for fmt in plan["formats"] for path in fmt["exports"] if Path(path).exists()]
+    return existing[0] if existing else None
+
+
+@mcp.tool()
+def poster_factory_job_create(
+    recipe: dict[str, Any],
+    client_request_id: str | None = None,
+    start: bool = True,
+) -> dict[str, Any]:
+    """Validate a Poster Factory recipe, refuse existing outputs before queueing, persist it as a poster job and (by default) start it on the bounded background worker. Returns immediately; poll artwork_job_status/job_status and fetch artwork_job_result/job_result. client_request_id makes create retries idempotent."""
+    planned = poster_factory_plan(recipe)
+    if not planned.get("ok"):
+        return planned
+    plan = planned["data"]
+    existing = _poster_existing_output(plan)
+    if existing:
+        return {
+            "ok": False,
+            "error": {
+                "code": "INVALID_PATH",
+                "message": f"Output exists: {Path(existing).name}",
+                "recoverable": True,
+            },
+        }
+    try:
+        job = jobs.create_poster(plan["recipe"], client_request_id=client_request_id)
+    except Exception as exc:
+        return {"ok": False, "error": {"code": "JOB_CREATE_FAILED", "message": str(exc), "recoverable": True}}
+    if start and job.status not in FINAL_STATES:
+        return _submit_job(job)
+    return _ok(_job_view(job))
+
 
 
 @mcp.tool()

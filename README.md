@@ -264,8 +264,14 @@ remote control + preview; the PC with GIMP is the render host. AI commands
 from the network must arrive through an authenticated relay
 (TriForce/Helper) and the wrapper validation, never through an
 unauthenticated network bind: `validate_bind` refuses non-loopback binds
-without explicit opt-in and token. Rendering is an async artwork job the
-client polls, because a render can exceed a synchronous MCP timeout.
+without explicit opt-in and token. Rendering is an async job the client
+polls, because a render can exceed a synchronous MCP timeout:
+`artwork_job_create` with `start=true` or `artwork_job_start` / `job_start`
+queue work on one bounded background worker and return immediately;
+`job_status` polls progress/queue position and `job_result` returns the
+terminal sanitized result. Poster Factory has the same contract via
+`poster_factory_job_create`. The synchronous `artwork_job_run` and
+`poster_factory_create` tools remain only as labelled legacy paths.
 
 Prototype tools: `wrapper_quick_tools`, `wrapper_plan`,
 `wrapper_artwork_create`, `wrapper_artwork_status`, `wrapper_artwork_list`,
@@ -274,5 +280,6 @@ Prototype tools: `wrapper_quick_tools`, `wrapper_plan`,
 `src/gimp_mcp/wrapper.py` (platform-neutral, unit-tested). The
 Android-first client prototype lives in `android/` (native Java,
 framework-only UI, quick-tool bar above the prompt, on-device
-prompt/endpoint validation, JVM unit tests; see `android/README.md`);
+prompt/endpoint validation, async-job start/polling, JVM unit tests; see
+`android/README.md`);
 a touch editor and the Horizon client are follow-up slices.

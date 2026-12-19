@@ -28,17 +28,26 @@ wrapper.
   artwork version via `wrapper_preview_get` (bounded base64, max 1 MiB
   PNG/JPG/WebP, only the stored preview path is read on the host),
   re-validates MIME type/size/base64 on-device, checks decoded size and
-  dimensions, and shows the bitmap. Async-job polling backoff is implemented in
-  `WrapperProtocol` because host renders can outlive a synchronous MCP
-  timeout (~155 s/format measured for Poster Factory).
+  dimensions, and shows the bitmap.
+- **Start async job** creates an artwork job with `start=true` and a
+  client request id, then polls `job_status` with backoff and fetches
+  `job_result` at a terminal state. Job ID, status, progress, step and
+  queue position are shown; paused jobs stop polling and ask for an
+  explicit host resume/start. Host renders can outlive a synchronous MCP
+  timeout (~155 s/format measured for Poster Factory), so the phone never
+  blocks on the render itself.
+- UI fixes from the Pixel screenshot: status-bar/window insets, visible
+  labels instead of truncated hints, quick tools in wrapping rows, and
+  weighted full-width action rows (Load preview is no longer squeezed).
 
 ## What this slice is not (next slices, honestly)
 
 - No rendering on the phone and no model key in the app. GIMP renders on
   the PC host (`zombie-pc`); the phone is remote control + preview.
 - No touch editor, no model picker UI, no release signing yet. A plan
-  answer is not a finished image and the UI says so; the preview shows
-  the last recorded version, it does not render anything itself.
+  answer is not a finished image and the UI says so; an async job still
+  needs a reachable host/provider/GIMP path, and the preview shows the
+  last recorded version, it does not render anything itself.
 
 ## Build & test
 
@@ -50,5 +59,4 @@ cd android
 
 Versions are pinned to the AILinux build host cache (Gradle 8.14.3,
 AGP 8.7.3, JUnit 4.13.2) so it builds offline there; CI resolves the
-same versions. Stacked on the wrapper-core branch
-(`feat/wrapper-prototype`, PR #4) until that merges.
+same versions.

@@ -399,9 +399,109 @@ public final class WrapperProtocol {
             case "failed":
             case "error":
             case "cancelled":
+            case "stalled":
                 return true;
             default:
                 return false;
+        }
+    }
+
+    /** Paused work needs an explicit resume/start; do not poll it forever. */
+    public static boolean isPausedJobState(String state) {
+        return state != null && state.trim().equalsIgnoreCase("paused");
+    }
+
+    /** Sanitized async-job status shown by the Android remote. */
+    public static final class JobSnapshot {
+        public final String jobId;
+        public final String status;
+        public final double progress;
+        public final long currentStep;
+        public final long totalSteps;
+        public final long queuePosition; // -1 when not queued/unknown
+        public final String error;
+
+        JobSnapshot(String jobId, String status, double progress,
+                    long currentStep, long totalSteps, long queuePosition,
+                    String error) {
+            this.jobId = jobId;
+            this.status = status;
+            this.progress = progress;
+            this.currentStep = currentStep;
+            this.totalSteps = totalSteps;
+            this.queuePosition = queuePosition;
+            this.error = error;
+        }
+
+        public boolean terminal() {
+            return isTerminalJobState(status);
+        }
+
+        public boolean paused() {
+            return isPausedJobState(status);
+        }
+    }
+
+    /**
+     * Parse an artwork_job_create/start/status/result answer. The host
+     * already strips paths/secrets; the phone still validates the fields
+     * it displays and never treats a missing status as success.
+     */
+    public static JobSnapshot parseJobSnapshot(String body) {
+        if (body == null || body.isEmpty()) {
+            throw new IllegalArgumentException("empty job response");
+        }
+        String jobId = extractJsonString(body, "job_id");
+        String status = extractJsonString(body, "status");
+        if (jobId == null || jobId.trim().isEmpty()) {
+            throw new IllegalArgumentException("job response carries no job_id");
+        }
+        if (status == null || status.trim().isEmpty()) {
+            throw new IllegalArgumentException("job response carries no status");
+        }
+        double progress = extractJsonDouble(body, "progress");
+        if (Double.isNaN(progress) || progress < 0.0 || progress > 100.0) {
+            progress = 0.0;
+        }
+        long current = Math.max(0L, extractJsonNumber(body, "current_step"));
+        long total = Math.max(0L, extractJsonNumber(body, "total_steps"));
+        long queuePosition = extractJsonNumber(body, "queue_position");
+        String error = extractJsonString(body, "error");
+        return new JobSnapshot(jobId.trim(), status.trim().toLowerCase(),
+                progress, current, total, queuePosition, error);
+    }
+
+    private static double extractJsonDouble(String body, String key) {
+        String needle = "\"" + key + "\"";
+        int at = body.indexOf(needle);
+        if (at < 0) {
+            return Double.NaN;
+        }
+        int colon = body.indexOf(':', at + needle.length());
+        if (colon < 0) {
+            return Double.NaN;
+        }
+        int start = colon + 1;
+        while (start < body.length() && Character.isWhitespace(body.charAt(start))) {
+            start++;
+        }
+        int end = start;
+        while (end < body.length()) {
+            char c = body.charAt(end);
+            if (Character.isDigit(c) || c == '.' || c == '-' || c == '+'
+                    || c == 'e' || c == 'E') {
+                end++;
+            } else {
+                break;
+            }
+        }
+        if (end == start) {
+            return Double.NaN;
+        }
+        try {
+            return Double.parseDouble(body.substring(start, end));
+        } catch (NumberFormatException e) {
+            return Double.NaN;
         }
     }
 }
